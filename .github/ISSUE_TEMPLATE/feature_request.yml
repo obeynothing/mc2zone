@@ -1,0 +1,17 @@
+name: Feature Request / Funktionswunsch
+description: Suggest a new feature or improvement / Eine neue Funktion vorschlagen
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Description / Beschreibung
+      description: What would you like mc2zone to support or improve? (German or English)
+    validations:
+      required: true
+  - type: textarea
+    id: usecase
+    attributes:
+      label: Use Case / Anwendungsfall
+      description: How would this help when flying in The Zone FPV?

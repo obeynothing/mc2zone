@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 220" width="1100" height="220" font-family="Segoe UI, Arial, sans-serif">
+  <rect width="1100" height="220" rx="10" fill="#13161f" stroke="#2c3246" stroke-width="1.5"/>
+
+  <!-- Step 1 Card -->
+  <rect x="26" y="28" width="308" height="164" rx="8" fill="#1e2230" stroke="#31384c" stroke-width="1.2"/>
+  <rect x="26" y="28" width="308" height="4" rx="2" fill="#38bdf8"/>
+  <circle cx="56" cy="60" r="14" fill="#162436" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="56" y="65" text-anchor="middle" fill="#38bdf8" font-size="13" font-weight="700">1</text>
+  <text x="80" y="59" fill="#ffffff" font-size="14" font-weight="700">Minecraft Java World</text>
+  <text x="80" y="74" fill="#8b93a7" font-size="11">Versions 1.2.1 – 1.21+ (Anvil .mca)</text>
+  <line x1="42" y1="88" x2="318" y2="88" stroke="#2c3246" stroke-width="1"/>
+  <text x="42" y="110" fill="#cbd5e1" font-size="11.5">• Overworld, Nether (auto-peeled) &amp; End</text>
+  <text x="42" y="131" fill="#cbd5e1" font-size="11.5">• Pre-1.13 legacy IDs (1.2–1.12) &amp; Forge</text>
+  <text x="42" y="152" fill="#cbd5e1" font-size="11.5">• Optional original .jar block textures</text>
+  <text x="42" y="173" fill="#94a3b8" font-size="10.5">Fast seek-based chunk reading</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="344" y1="110" x2="384" y2="110" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="382,103 394,110 382,117" fill="#38bdf8"/>
+
+  <!-- Step 2 Card -->
+  <rect x="402" y="28" width="308" height="164" rx="8" fill="#1e2230" stroke="#3ba55d" stroke-width="1.2"/>
+  <rect x="402" y="28" width="308" height="4" rx="2" fill="#3ba55d"/>
+  <circle cx="432" cy="60" r="14" fill="#162e21" stroke="#3ba55d" stroke-width="1.5"/>
+  <text x="432" y="65" text-anchor="middle" fill="#52c478" font-size="13" font-weight="700">2</text>
+  <text x="456" y="59" fill="#ffffff" font-size="14" font-weight="700">mc2zone Optimizer</text>
+  <text x="456" y="74" fill="#8b93a7" font-size="11">Pure Python 3.8+ (0 dependencies)</text>
+  <line x1="418" y1="88" x2="694" y2="88" stroke="#2c3246" stroke-width="1"/>
+  <text x="418" y="110" fill="#cbd5e1" font-size="11.5">• Interactive Top-Down Map Preview</text>
+  <text x="418" y="131" fill="#cbd5e1" font-size="11.5">• Rect &amp; Round/Ellipse • 3D stairs/slabs</text>
+  <text x="418" y="152" fill="#cbd5e1" font-size="11.5">• Hidden-face culling &amp; Greedy Meshing</text>
+  <text x="418" y="173" fill="#52c478" font-size="10.5">Baked biome tinting (grass &amp; foliage)</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="720" y1="110" x2="760" y2="110" stroke="#3ba55d" stroke-width="2.5" stroke-linecap="round"/>
+  <polygon points="758,103 770,110 758,117" fill="#3ba55d"/>
+
+  <!-- Step 3 Card -->
+  <rect x="778" y="28" width="296" height="164" rx="8" fill="#1e2230" stroke="#31384c" stroke-width="1.2"/>
+  <rect x="778" y="28" width="296" height="4" rx="2" fill="#a855f7"/>
+  <circle cx="808" cy="60" r="14" fill="#261a36" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="808" y="65" text-anchor="middle" fill="#c084fc" font-size="13" font-weight="700">3</text>
+  <text x="832" y="59" fill="#ffffff" font-size="14" font-weight="700">The Zone FPV</text>
+  <text x="832" y="74" fill="#8b93a7" font-size="11">Ready-to-fly Custom Map (.glb)</text>
+  <line x1="794" y1="88" x2="1058" y2="88" stroke="#2c3246" stroke-width="1"/>
+  <text x="794" y="110" fill="#cbd5e1" font-size="11.5">• Single binary glTF 2.0 (.glb) output</text>
+  <text x="794" y="131" fill="#cbd5e1" font-size="11.5">• Godot surface limit safe (≤ 200/mesh)</text>
+  <text x="794" y="152" fill="#cbd5e1" font-size="11.5">• Flyable doors, gates &amp; windows</text>
+  <text x="794" y="173" fill="#c084fc" font-size="10.5">custom_maps/&lt;Name&gt;/&lt;Name&gt;.glb</text>
+</svg>

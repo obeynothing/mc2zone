@@ -1,0 +1,42 @@
+name: Bug Report / Fehler melden
+description: Report a problem with mc2zone / Ein Problem mit mc2zone melden
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! / Danke für die Fehlermeldung!
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / Was ist passiert?
+      description: Describe the issue clearly (German or English).
+    validations:
+      required: true
+  - type: input
+    id: mc_version
+    attributes:
+      label: Minecraft & Modloader Version
+      placeholder: e.g. Java 1.21.1 Vanilla / 1.12.2 Forge
+  - type: dropdown
+    id: dimension
+    attributes:
+      label: Dimension
+      options:
+        - overworld
+        - nether
+        - end
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Interface / Modus
+      options:
+        - GUI (mc2zone_starten.bat / python mc2zone.py)
+        - CLI (command line)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console / Log Output
+      description: Copy & paste the log lines from the mc2zone window or terminal.
+      render: text
