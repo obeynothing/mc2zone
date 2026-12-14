@@ -2,6 +2,19 @@
 
 All notable changes to **mc2zone** are documented in this file.
 
+## [1.1.1] - 2026-12-14
+
+### Fixed
+- **3D Stairs & Slabs Export Crash (`min() iterable argument is empty`):** Deferred material buffer allocation in `_emit_octant_block` and skipped empty geometry buffers in `_convert_world` and `write_glb` when a stair/slab face group is 100% occluded by neighboring blocks.
+- **Dotted Progressive Preview Artifacts:** Added a seamless coarse-to-fine preview underlay (`fallback` from `step1`) in `_assemble_topdown_ppm` so unrefined regions stay filled with coarse terrain tiles instead of showing dark slate dots while refining.
+
+### Changed & Improved
+- **Responsive GUI During Export (Subprocess Isolation + Cancel):** Runs map exports in an isolated Python subprocess (`subprocess.Popen`) with a live **Cancel / Abbrechen** button and clean window-close termination, eliminating GIL/GC UI freezes while creating large maps.
+- **Major Preview & Conversion Speedups:**
+  - Byte-level `NBTReader.skip`, `root_chunk_minimal`, and `root_heightmaps_only` readers skip `BlockLight`, `SkyLight`, `Entities`, `TileEntities`, and `Biomes`.
+  - Bulk `.mca` region reads (`World.read_region_bytes` / `chunk_from_bytes`) in `surface_range`, `_convert_world`, and `render_topdown_ppm` (`>= 12` chunks per region) avoid thousands of individual disk/NAS seeks.
+  - Grouped per-chunk column extraction (`chunk_topdown_cols`), `_ZERO_4096` empty-section fast skip, `chunk_sections` Y-range pre-filtering, dynamic chunk cap (`count_uncached_chunks`) for wide previews, and `row_nonempty` + buried-block culling fast path in `_convert_world`.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

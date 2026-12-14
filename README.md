@@ -6,7 +6,7 @@
 
 **Convert Minecraft Java Edition worlds (1.2.1 – 1.21+) into optimized `.glb` custom maps for *The Zone FPV Simulator*.**
 
-[![Version](https://img.shields.io/badge/release-v1.1.0-3ba55d?style=for-the-badge)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/release-v1.1.1-3ba55d?style=for-the-badge)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-38bdf8?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-52c478?style=for-the-badge)](#english)
 [![Minecraft](https://img.shields.io/badge/Minecraft%20Java-1.2.1%20–%201.21%2B-6ab54c?style=for-the-badge)](#english)

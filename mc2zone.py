@@ -24,10 +24,11 @@ import hashlib
 import zipfile
 import argparse
 import threading
+import subprocess
 from array import array
 from collections import defaultdict
 
-__version__ = '1.1.0'
+__version__ = '1.1.1'
 
 # =============================================================================
 # Uebersetzungen (DE / EN)
@@ -82,6 +83,8 @@ TR = {
         'zone_hint': ('Wichtig für The Zone: Die Datei muss unter custom_maps\\<Name>\\<Name>.glb liegen '
                       '– Ordnername und Dateiname müssen exakt identisch sein, sonst bleibt die Map im Spiel leer.'),
         'btn_build': 'Map erstellen',
+        'btn_cancel': 'Abbrechen',
+        'log_cancelled': 'Export abgebrochen.',
         'preview_title': 'Top-Down Vorschau',
         'preview_wait': 'Welt wählen für Vorschau',
         'preview_loading': 'Lade Vorschau…',
@@ -199,6 +202,8 @@ TR = {
         'zone_hint': ('Important for The Zone: Save the file as custom_maps\\<Name>\\<Name>.glb '
                       '– folder name and file name must match exactly, otherwise the map loads empty.'),
         'btn_build': 'Create Map',
+        'btn_cancel': 'Cancel',
+        'log_cancelled': 'Export cancelled.',
         'preview_title': 'Top-Down Preview',
         'preview_wait': 'Select a world to preview',
         'preview_loading': 'Loading preview…',
@@ -298,6 +303,10 @@ def tr(lang, key, *args):
 # =============================================================================
 
 
+_NBT_FIXED = (0, 1, 2, 4, 8, 4, 8)
+_ZERO_4096 = bytes(4096)
+
+
 class NBTReader:
     def __init__(self, data):
         self.d = data
@@ -313,6 +322,43 @@ class NBTReader:
         s = self.d[self.p:self.p + n].decode('utf-8', 'replace')
         self.p += n
         return s
+
+    def _skip_str(self):
+        n = self._u('>H', 2)
+        self.p += n
+
+    def skip(self, t):
+        if 1 <= t <= 6:
+            self.p += _NBT_FIXED[t]
+        elif t == 7:
+            n = self._u('>i', 4)
+            self.p += n
+        elif t == 8:
+            n = self._u('>H', 2)
+            self.p += n
+        elif t == 9:
+            et = self._u('>b', 1)
+            n = self._u('>i', 4)
+            if 1 <= et <= 6:
+                self.p += n * _NBT_FIXED[et]
+            else:
+                for _ in range(n):
+                    self.skip(et)
+        elif t == 10:
+            while True:
+                tt = self._u('>b', 1)
+                if tt == 0:
+                    return
+                self._skip_str()
+                self.skip(tt)
+        elif t == 11:
+            n = self._u('>i', 4)
+            self.p += 4 * n
+        elif t == 12:
+            n = self._u('>i', 4)
+            self.p += 8 * n
+        else:
+            raise ValueError('Unbekannter NBT-Tag %d' % t)
 
     def payload(self, t):
         if t == 1: return self._u('>b', 1)
@@ -351,10 +397,93 @@ class NBTReader:
             return v
         raise ValueError('Unbekannter NBT-Tag %d' % t)
 
+    def _read_section(self):
+        c = {}
+        while True:
+            tt = self._u('>b', 1)
+            if tt == 0:
+                return c
+            name = self._str()
+            if name in ('Y', 'block_states', 'Palette', 'BlockStates', 'Blocks', 'Data', 'Add'):
+                c[name] = self.payload(tt)
+            else:
+                self.skip(tt)
+
+    def _read_sections_list(self):
+        et = self._u('>b', 1)
+        n = self._u('>i', 4)
+        if et == 10:
+            return [self._read_section() for _ in range(n)]
+        return [self.payload(et) for _ in range(n)]
+
+    def _read_level_minimal(self):
+        c = {}
+        while True:
+            tt = self._u('>b', 1)
+            if tt == 0:
+                return c
+            name = self._str()
+            if name == 'Sections' and tt == 9:
+                c[name] = self._read_sections_list()
+            elif name in ('Heightmaps', 'HeightMap'):
+                c[name] = self.payload(tt)
+            else:
+                self.skip(tt)
+
+    def _read_level_heightmaps(self):
+        c = {}
+        while True:
+            tt = self._u('>b', 1)
+            if tt == 0:
+                return c
+            name = self._str()
+            if name in ('Heightmaps', 'HeightMap'):
+                c[name] = self.payload(tt)
+            else:
+                self.skip(tt)
+
     def root(self):
         t = self._u('>b', 1)
         self._str()
         return self.payload(t)
+
+    def root_heightmaps_only(self):
+        t = self._u('>b', 1)
+        self._skip_str()
+        if t != 10:
+            return self.payload(t)
+        c = {}
+        while True:
+            tt = self._u('>b', 1)
+            if tt == 0:
+                return c
+            name = self._str()
+            if name == 'Level' and tt == 10:
+                c[name] = self._read_level_heightmaps()
+            elif name in ('DataVersion', 'Heightmaps'):
+                c[name] = self.payload(tt)
+            else:
+                self.skip(tt)
+
+    def root_chunk_minimal(self):
+        t = self._u('>b', 1)
+        self._skip_str()
+        if t != 10:
+            return self.payload(t)
+        c = {}
+        while True:
+            tt = self._u('>b', 1)
+            if tt == 0:
+                return c
+            name = self._str()
+            if name == 'sections' and tt == 9:
+                c[name] = self._read_sections_list()
+            elif name == 'Level' and tt == 10:
+                c[name] = self._read_level_minimal()
+            elif name in ('DataVersion', 'Heightmaps'):
+                c[name] = self.payload(tt)
+            else:
+                self.skip(tt)
 
 
 def read_nbt_file(path):
@@ -515,39 +644,32 @@ class World:
             self._cache[key] = open(fn, 'rb').read() if os.path.exists(fn) else None
         return self._cache[key]
 
-    def chunk(self, cx, cz):
-        rx, rz = cx >> 5, cz >> 5
-        if (rx, rz) in self._cache:
-            data = self._cache[(rx, rz)]
-            if not data or len(data) < 8192:
-                return None
-            i = 4 * ((cx & 31) + (cz & 31) * 32)
-            off = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
-            if off < 2:
-                return None
-            p = off * 4096
-            if p + 5 > len(data):
-                return None
-            length = struct.unpack_from('>I', data, p)[0]
-            if length < 1:
-                return None
-            comp = data[p + 4]
-            raw = data[p + 5:p + 4 + length]
-        else:
-            off, cnt = self.chunk_loc(cx, cz)
-            if off == 0:
-                return None
-            f = self._file(rx, rz)
-            f.seek(off * 4096)
-            buf = f.read(cnt * 4096)
-            if len(buf) < 5:
-                return None
-            length, comp = struct.unpack_from('>IB', buf, 0)
-            if length < 1:
-                return None
-            if 4 + length > len(buf):
-                buf += f.read((4 + length) - len(buf))
-            raw = buf[5:4 + length]
+    def read_region_bytes(self, rx, rz):
+        """Liest eine Region-Datei einmalig als Bytes ohne sie im Cache zu halten."""
+        if (rx, rz) not in self.region_set():
+            return None
+        fn = os.path.join(self.rdir, 'r.%d.%d.mca' % (rx, rz))
+        try:
+            with open(fn, 'rb') as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def chunk_from_bytes(self, data, cx, cz, minimal=True, heightmaps_only=False):
+        if not data or len(data) < 8192:
+            return None
+        i = 4 * ((cx & 31) + (cz & 31) * 32)
+        off = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]
+        if off < 2:
+            return None
+        p = off * 4096
+        if p + 5 > len(data):
+            return None
+        length = struct.unpack_from('>I', data, p)[0]
+        if length < 1:
+            return None
+        comp = data[p + 4]
+        raw = data[p + 5:p + 4 + length]
         if comp & 128:  # Chunk in externer .mcc-Datei
             fn = os.path.join(self.rdir, 'c.%d.%d.mcc' % (cx, cz))
             with open(fn, 'rb') as mf:
@@ -561,7 +683,46 @@ class World:
             pass
         else:
             raise ValueError('Chunk-Kompression %d wird nicht unterstuetzt (LZ4?)' % comp)
-        return NBTReader(raw).root()
+        rdr = NBTReader(raw)
+        if heightmaps_only:
+            return rdr.root_heightmaps_only()
+        return rdr.root_chunk_minimal() if minimal else rdr.root()
+
+    def chunk(self, cx, cz, minimal=True, heightmaps_only=False):
+        rx, rz = cx >> 5, cz >> 5
+        if (rx, rz) in self._cache:
+            return self.chunk_from_bytes(self._cache[(rx, rz)], cx, cz, minimal, heightmaps_only)
+        off, cnt = self.chunk_loc(cx, cz)
+        if off == 0:
+            return None
+        f = self._file(rx, rz)
+        f.seek(off * 4096)
+        buf = f.read(cnt * 4096)
+        if len(buf) < 5:
+            return None
+        length, comp = struct.unpack_from('>IB', buf, 0)
+        if length < 1:
+            return None
+        if 4 + length > len(buf):
+            buf += f.read((4 + length) - len(buf))
+        raw = buf[5:4 + length]
+        if comp & 128:  # Chunk in externer .mcc-Datei
+            fn = os.path.join(self.rdir, 'c.%d.%d.mcc' % (cx, cz))
+            with open(fn, 'rb') as mf:
+                raw = mf.read()
+            comp &= 127
+        if comp == 1:
+            raw = gzip.decompress(raw)
+        elif comp == 2:
+            raw = zlib.decompress(raw)
+        elif comp == 3:
+            pass
+        else:
+            raise ValueError('Chunk-Kompression %d wird nicht unterstuetzt (LZ4?)' % comp)
+        rdr = NBTReader(raw)
+        if heightmaps_only:
+            return rdr.root_heightmaps_only()
+        return rdr.root_chunk_minimal() if minimal else rdr.root()
 
 
 def unpack_longs(longs, count, spanning):
@@ -668,22 +829,28 @@ def _make_legacy_entry(bid, meta, extra=None):
     return full
 
 
-def chunk_sections(nbt, extra=None, detailed=False):
+def chunk_sections(nbt, extra=None, detailed=False, sy_lo=None, sy_hi=None):
     """liefert (section_y, [blocknamen|eintrag], indices|None)"""
     dv = nbt.get('DataVersion', 0)
     spanning = dv < 2529  # vor 1.16: Werte duerfen ueber Long-Grenzen gehen
     if 'sections' in nbt:  # 1.18+
         for s in nbt['sections']:
+            sy = s.get('Y', 0)
+            if (sy_lo is not None and sy < sy_lo) or (sy_hi is not None and sy > sy_hi):
+                continue
             bs = s.get('block_states')
             if not bs or 'palette' not in bs:
                 continue
             pal = ([_make_modern_entry(e) for e in bs['palette']] if detailed
                    else [e.get('Name', 'minecraft:air') for e in bs['palette']])
             data = bs.get('data')
-            yield s['Y'], pal, (unpack_longs(data, 4096, spanning) if data else None)
+            yield sy, pal, (unpack_longs(data, 4096, spanning) if data else None)
     elif 'Level' in nbt:  # 1.13 - 1.17
         lvl = nbt['Level']
         for s in lvl.get('Sections', []):
+            sy = s.get('Y', 0)
+            if (sy_lo is not None and sy < sy_lo) or (sy_hi is not None and sy > sy_hi):
+                continue
             if 'Palette' not in s:
                 if 'Blocks' in s:  # bis 1.12: numerische Block-IDs
                     yield legacy_section(s, extra, detailed)
@@ -691,7 +858,7 @@ def chunk_sections(nbt, extra=None, detailed=False):
             pal = ([_make_modern_entry(e) for e in s['Palette']] if detailed
                    else [e.get('Name', 'minecraft:air') for e in s['Palette']])
             data = s.get('BlockStates')
-            yield s['Y'], pal, (unpack_longs(data, 4096, spanning) if data else None)
+            yield sy, pal, (unpack_longs(data, 4096, spanning) if data else None)
 
 
 def chunk_heightmaps(nbt):
@@ -798,8 +965,10 @@ def legacy_name(bid, meta, extra=None):
 def legacy_section(s, extra=None, detailed=False):
     """Wandelt eine Section im alten Format (Blocks/Data/Add) in (Y, palette, indices) um."""
     blocks = s['Blocks']
-    data = s.get('Data') or bytes(2048)
     add = s.get('Add')
+    if add is None and blocks == _ZERO_4096:
+        return s['Y'], ['minecraft:air'], None
+    data = s.get('Data') or bytes(2048)
     keys = [0] * 4096
     for i in range(4096):
         b = blocks[i] & 0xFF
@@ -1426,7 +1595,7 @@ def surface_range(world, x1, z1, x2, z2, shape='rect'):
             return True
         return ((wx + 0.5 - wcx) / mrx) ** 2 + ((wz + 0.5 - wcz) / mrz) ** 2 <= 1.0
 
-    scanned = 0
+    by_reg = defaultdict(list)
     for cx in range(x1 >> 4, (x2 >> 4) + 1):
         for cz in range(z1 >> 4, (z2 >> 4) + 1):
             if is_round:
@@ -1434,11 +1603,19 @@ def surface_range(world, x1, z1, x2, z2, shape='rect'):
                 qz = min(max(wcz, cz * 16), cz * 16 + 16)
                 if ((qx - wcx) / mrx) ** 2 + ((qz - wcz) / mrz) ** 2 > 1.02:
                     continue
+            by_reg[(cx >> 5, cz >> 5)].append((cx, cz))
+
+    scanned = 0
+    for (rx, rz), ccoords in sorted(by_reg.items()):
+        reg_data = world.read_region_bytes(rx, rz)
+        if not reg_data:
+            continue
+        for cx, cz in ccoords:
             scanned += 1
             if (scanned & 15) == 0:
                 time.sleep(0)
             try:
-                nbt = world.chunk(cx, cz)
+                nbt = world.chunk_from_bytes(reg_data, cx, cz, heightmaps_only=True)
             except Exception:
                 continue
             if not nbt:
@@ -1512,7 +1689,17 @@ def _chunk_sec_source(nbt):
     return (), False, False
 
 
-def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, ymax=None):
+def _leg_rgb(b, meta, extra, water, cache):
+    key = (b << 4) | meta
+    if key in cache:
+        return cache[key]
+    nm = short(legacy_name(b, meta, extra))
+    res = None if is_preview_skipped(nm, water) else preview_rgb(nm)
+    cache[key] = res
+    return res
+
+
+def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, ymax=None, leg_cache=None):
     """Extrahiert 16x16 Oberflaechenfarben (768 Bytes) und Hoehen (256 signed shorts) eines Chunks."""
     rgb = bytearray(768)
     heights = array('h', [-32768] * 256)
@@ -1520,6 +1707,8 @@ def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, 
     if not raw_secs:
         return bytes(rgb), heights
 
+    if leg_cache is None:
+        leg_cache = {}
     peel_roof = (dim == 'nether' and ymax is None)
     y_hi_cap = 126 if peel_roof else ymax
     seen_air = bytearray(256) if peel_roof else None
@@ -1551,8 +1740,14 @@ def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, 
             data = s.get('BlockStates')
         elif 'Blocks' in s:
             bl = s['Blocks']
-            dt = s.get('Data') or bytes(2048)
             add = s.get('Add')
+            if add is None and bl == _ZERO_4096:
+                if peel_roof:
+                    for col in range(256):
+                        if heights[col] == -32768:
+                            seen_air[col] = 1
+                continue
+            dt = s.get('Data') or bytes(2048)
             for col in range(256):
                 if heights[col] != -32768:
                     continue
@@ -1568,12 +1763,11 @@ def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, 
                         continue
                     d = dt[idx >> 1]
                     meta = (d >> 4) if (idx & 1) else (d & 15)
-                    nm = short(legacy_name(b, meta, extra))
-                    if is_preview_skipped(nm, water):
+                    c = _leg_rgb(b, meta, extra, water, leg_cache)
+                    if c is None:
                         if peel_roof:
                             seen_air[col] = 1
                     else:
-                        c = preview_rgb(nm)
                         if peel_roof and not seen_air[col]:
                             if fallback[col] is None:
                                 fallback[col] = (by0 + ly, c)
@@ -1585,6 +1779,28 @@ def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, 
                             break
             continue
         else:
+            continue
+
+        if len(raw_pal) == 1:
+            nm0 = short(raw_pal[0].get('Name', 'minecraft:air'))
+            if is_preview_skipped(nm0, water):
+                if peel_roof:
+                    for col in range(256):
+                        if heights[col] == -32768:
+                            seen_air[col] = 1
+                continue
+            c = preview_rgb(nm0)
+            top_y = by0 + ly_hi
+            for col in range(256):
+                if heights[col] == -32768:
+                    if peel_roof and not seen_air[col]:
+                        if fallback[col] is None:
+                            fallback[col] = (top_y, c)
+                    else:
+                        heights[col] = top_y
+                        j = col * 3
+                        rgb[j], rgb[j + 1], rgb[j + 2] = c
+                        rem -= 1
             continue
 
         pal_names = [short(e.get('Name', 'minecraft:air')) for e in raw_pal]
@@ -1611,28 +1827,89 @@ def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, 
                         rem -= 1
             continue
 
-        idx_arr = unpack_longs(data, 4096, spanning)
         prgb = [None if pskip[i] else preview_rgb(pal_names[i]) for i in range(len(pal_names))]
         plen = len(prgb)
-        for col in range(256):
-            if heights[col] != -32768:
-                continue
-            for ly in range(ly_hi, ly_lo - 1, -1):
-                p = idx_arr[(ly << 8) | col]
-                c = prgb[p] if p < plen else None
-                if c is None:
-                    if peel_roof:
-                        seen_air[col] = 1
-                else:
-                    if peel_roof and not seen_air[col]:
-                        if fallback[col] is None:
-                            fallback[col] = (by0 + ly, c)
+        if rem <= 48:
+            n_longs = len(data)
+            if spanning:
+                bits = n_longs * 64 // 4096
+                bmask = (1 << bits) - 1
+                for col in range(256):
+                    if heights[col] != -32768:
+                        continue
+                    for ly in range(ly_hi, ly_lo - 1, -1):
+                        if bits <= 0:
+                            p = 0
+                        else:
+                            bo = ((ly << 8) | col) * bits
+                            li = bo >> 6
+                            if li >= n_longs:
+                                p = 0
+                            else:
+                                sh = bo & 63
+                                v = data[li] >> sh
+                                if sh + bits > 64 and li + 1 < n_longs:
+                                    v |= data[li + 1] << (64 - sh)
+                                p = v & bmask
+                        c = prgb[p] if p < plen else None
+                        if c is None:
+                            if peel_roof:
+                                seen_air[col] = 1
+                        else:
+                            if peel_roof and not seen_air[col]:
+                                if fallback[col] is None:
+                                    fallback[col] = (by0 + ly, c)
+                            else:
+                                heights[col] = by0 + ly
+                                j = col * 3
+                                rgb[j], rgb[j + 1], rgb[j + 2] = c
+                                rem -= 1
+                                break
+            else:
+                per = -(-4096 // n_longs)
+                bits = 64 // per
+                bmask = (1 << bits) - 1
+                for col in range(256):
+                    if heights[col] != -32768:
+                        continue
+                    for ly in range(ly_hi, ly_lo - 1, -1):
+                        li, pos = divmod((ly << 8) | col, per)
+                        p = (data[li] >> (pos * bits)) & bmask if li < n_longs else 0
+                        c = prgb[p] if p < plen else None
+                        if c is None:
+                            if peel_roof:
+                                seen_air[col] = 1
+                        else:
+                            if peel_roof and not seen_air[col]:
+                                if fallback[col] is None:
+                                    fallback[col] = (by0 + ly, c)
+                            else:
+                                heights[col] = by0 + ly
+                                j = col * 3
+                                rgb[j], rgb[j + 1], rgb[j + 2] = c
+                                rem -= 1
+                                break
+        else:
+            idx_arr = unpack_longs(data, 4096, spanning)
+            for col in range(256):
+                if heights[col] != -32768:
+                    continue
+                for ly in range(ly_hi, ly_lo - 1, -1):
+                    p = idx_arr[(ly << 8) | col]
+                    c = prgb[p] if p < plen else None
+                    if c is None:
+                        if peel_roof:
+                            seen_air[col] = 1
                     else:
-                        heights[col] = by0 + ly
-                        j = col * 3
-                        rgb[j], rgb[j + 1], rgb[j + 2] = c
-                        rem -= 1
-                        break
+                        if peel_roof and not seen_air[col]:
+                            if fallback[col] is None:
+                                fallback[col] = (by0 + ly, c)
+                        else:
+                            heights[col] = by0 + ly
+                            j = col * 3
+                            rgb[j], rgb[j + 1], rgb[j + 2] = c
+                            rem -= 1
+                            break
 
     if peel_roof and rem > 0:
         for col in range(256):
@@ -1644,19 +1921,24 @@ def chunk_topdown_tile(nbt, dim='overworld', water=True, extra=None, ymin=None, 
     return bytes(rgb), heights
 
 
-def chunk_topdown_single(nbt, lx, lz, dim='overworld', water=True, extra=None, ymin=None, ymax=None):
-    """Extrahiert genau eine Block-Saeule (lx, lz) aus einem Chunk -> (r, g, b, y)."""
+def chunk_topdown_cols(nbt, cols, dim='overworld', water=True, extra=None, ymin=None, ymax=None, leg_cache=None):
+    """Extrahiert gezielt mehrere Block-Saeulen [(lx, lz), ...] aus einem Chunk."""
     raw_secs, is_118, spanning = _chunk_sec_source(nbt)
     if not raw_secs:
-        return 0, 0, 0, -32768
+        return {(lx, lz): (0, 0, 0, -32768) for lx, lz in cols}
 
-    col = ((lz & 15) << 4) | (lx & 15)
+    if leg_cache is None:
+        leg_cache = {}
+    pending = list({((lz & 15) << 4) | (lx & 15) for lx, lz in cols})
     peel_roof = (dim == 'nether' and ymax is None)
     y_hi_cap = 126 if peel_roof else ymax
-    seen_air = False
-    fallback = None
+    seen_air = set()
+    fallback = {}
+    res = {}
 
     for s in sorted(raw_secs, key=lambda sec: sec.get('Y', 0), reverse=True):
+        if not pending:
+            break
         sy = s.get('Y', 0)
         by0 = sy * 16
         if y_hi_cap is not None and by0 > y_hi_cap:
@@ -1679,63 +1961,158 @@ def chunk_topdown_single(nbt, lx, lz, dim='overworld', water=True, extra=None, y
             data = s.get('BlockStates')
         elif 'Blocks' in s:
             bl = s['Blocks']
-            dt = s.get('Data') or bytes(2048)
             add = s.get('Add')
-            for ly in range(ly_hi, ly_lo - 1, -1):
-                idx = (ly << 8) | col
-                b = bl[idx] & 0xFF
-                if add is not None:
-                    a = add[idx >> 1]
-                    b |= ((a >> 4) if (idx & 1) else (a & 15)) << 8
-                if b == 0:
-                    seen_air = True
-                    continue
-                d = dt[idx >> 1]
-                meta = (d >> 4) if (idx & 1) else (d & 15)
-                nm = short(legacy_name(b, meta, extra))
-                if is_preview_skipped(nm, water):
-                    seen_air = True
-                else:
-                    c = preview_rgb(nm)
-                    if peel_roof and not seen_air:
-                        if fallback is None:
-                            fallback = (c[0], c[1], c[2], by0 + ly)
+            if add is None and bl == _ZERO_4096:
+                if peel_roof:
+                    seen_air.update(pending)
+                continue
+            dt = s.get('Data') or bytes(2048)
+            next_p = []
+            for col in pending:
+                done = False
+                for ly in range(ly_hi, ly_lo - 1, -1):
+                    idx = (ly << 8) | col
+                    b = bl[idx] & 0xFF
+                    if add is not None:
+                        a = add[idx >> 1]
+                        b |= ((a >> 4) if (idx & 1) else (a & 15)) << 8
+                    if b == 0:
+                        if peel_roof:
+                            seen_air.add(col)
+                        continue
+                    d = dt[idx >> 1]
+                    meta = (d >> 4) if (idx & 1) else (d & 15)
+                    c = _leg_rgb(b, meta, extra, water, leg_cache)
+                    if c is None:
+                        if peel_roof:
+                            seen_air.add(col)
                     else:
-                        return c[0], c[1], c[2], by0 + ly
+                        if peel_roof and col not in seen_air:
+                            if col not in fallback:
+                                fallback[col] = (c[0], c[1], c[2], by0 + ly)
+                        else:
+                            res[col] = (c[0], c[1], c[2], by0 + ly)
+                            done = True
+                            break
+                if not done:
+                    next_p.append(col)
+            pending = next_p
             continue
         else:
+            continue
+
+        if len(raw_pal) == 1:
+            nm0 = short(raw_pal[0].get('Name', 'minecraft:air'))
+            if is_preview_skipped(nm0, water):
+                if peel_roof:
+                    seen_air.update(pending)
+                continue
+            c = preview_rgb(nm0)
+            top_y = by0 + ly_hi
+            next_p = []
+            for col in pending:
+                if peel_roof and col not in seen_air:
+                    if col not in fallback:
+                        fallback[col] = (c[0], c[1], c[2], top_y)
+                    next_p.append(col)
+                else:
+                    res[col] = (c[0], c[1], c[2], top_y)
+            pending = next_p
             continue
 
         pal_names = [short(e.get('Name', 'minecraft:air')) for e in raw_pal]
         pskip = [is_preview_skipped(nm, water) for nm in pal_names]
         if all(pskip):
-            seen_air = True
+            if peel_roof:
+                seen_air.update(pending)
             continue
         if not data:
             c = preview_rgb(pal_names[0])
-            if peel_roof and not seen_air:
-                if fallback is None:
-                    fallback = (c[0], c[1], c[2], by0 + ly_hi)
-            else:
-                return c[0], c[1], c[2], by0 + ly_hi
+            top_y = by0 + ly_hi
+            next_p = []
+            for col in pending:
+                if peel_roof and col not in seen_air:
+                    if col not in fallback:
+                        fallback[col] = (c[0], c[1], c[2], top_y)
+                    next_p.append(col)
+                else:
+                    res[col] = (c[0], c[1], c[2], top_y)
+            pending = next_p
             continue
 
-        for ly in range(ly_hi, ly_lo - 1, -1):
-            p = unpack_one(data, (ly << 8) | col, spanning)
-            if p >= len(pal_names) or pskip[p]:
-                seen_air = True
-            else:
-                c = preview_rgb(pal_names[p])
-                if peel_roof and not seen_air:
-                    if fallback is None:
-                        fallback = (c[0], c[1], c[2], by0 + ly)
-                else:
-                    return c[0], c[1], c[2], by0 + ly
+        prgb = [None if pskip[i] else preview_rgb(pal_names[i]) for i in range(len(pal_names))]
+        plen = len(prgb)
+        n_longs = len(data)
+        next_p = []
+        if spanning:
+            bits = n_longs * 64 // 4096
+            bmask = (1 << bits) - 1
+            for col in pending:
+                done = False
+                for ly in range(ly_hi, ly_lo - 1, -1):
+                    if bits <= 0:
+                        p = 0
+                    else:
+                        bo = ((ly << 8) | col) * bits
+                        li = bo >> 6
+                        if li >= n_longs:
+                            p = 0
+                        else:
+                            sh = bo & 63
+                            v = data[li] >> sh
+                            if sh + bits > 64 and li + 1 < n_longs:
+                                v |= data[li + 1] << (64 - sh)
+                            p = v & bmask
+                    c = prgb[p] if p < plen else None
+                    if c is None:
+                        if peel_roof:
+                            seen_air.add(col)
+                    else:
+                        if peel_roof and col not in seen_air:
+                            if col not in fallback:
+                                fallback[col] = (c[0], c[1], c[2], by0 + ly)
+                        else:
+                            res[col] = (c[0], c[1], c[2], by0 + ly)
+                            done = True
+                            break
+                if not done:
+                    next_p.append(col)
+        else:
+            per = -(-4096 // n_longs)
+            bits = 64 // per
+            bmask = (1 << bits) - 1
+            for col in pending:
+                done = False
+                for ly in range(ly_hi, ly_lo - 1, -1):
+                    li, pos = divmod((ly << 8) | col, per)
+                    p = (data[li] >> (pos * bits)) & bmask if li < n_longs else 0
+                    c = prgb[p] if p < plen else None
+                    if c is None:
+                        if peel_roof:
+                            seen_air.add(col)
+                    else:
+                        if peel_roof and col not in seen_air:
+                            if col not in fallback:
+                                fallback[col] = (c[0], c[1], c[2], by0 + ly)
+                        else:
+                            res[col] = (c[0], c[1], c[2], by0 + ly)
+                            done = True
+                            break
+                if not done:
+                    next_p.append(col)
+        pending = next_p
 
-    return fallback if (peel_roof and fallback is not None) else (0, 0, 0, -32768)
+    for col in pending:
+        res[col] = fallback.get(col, (0, 0, 0, -32768))
+    return {(lx, lz): res[((lz & 15) << 4) | (lx & 15)] for lx, lz in cols}
 
 
-_SPARSE_THRESHOLD = 6.0
+def chunk_topdown_single(nbt, lx, lz, dim='overworld', water=True, extra=None, ymin=None, ymax=None, leg_cache=None):
+    """Extrahiert genau eine Block-Saeule (lx, lz) aus einem Chunk -> (r, g, b, y)."""
+    return chunk_topdown_cols(nbt, [(lx, lz)], dim, water, extra, ymin, ymax, leg_cache)[(lx, lz)]
+
+
+_SPARSE_THRESHOLD = 3.0
 
 
 def _trim_cache(cache, limit=32000, keep=None):
@@ -1751,16 +2128,24 @@ def _trim_cache(cache, limit=32000, keep=None):
 
 
 def _assemble_topdown_ppm(rw, rh, x_cols, z_rows, bpp, pixel_step, reg_set, world,
-                          tile_cache, col_cache, sparse_mode):
+                          tile_cache, col_cache, sparse_mode, fallback=None):
     rgb_buf = bytearray(rw * rh * 3)
     h_grid = array('h', [-32768] * (rw * rh))
     atten = 1.0 / max(1.0, (bpp * pixel_step) ** 0.35)
     t_get = tile_cache.get
     c_get = col_cache.get
     has_chunk = world.has_chunk
+    if fallback is not None:
+        f_rw, f_rh, f_step, f_rgb = fallback
+        fx_map = [min(f_rw - 1, (ix * pixel_step) // f_step) for ix in range(rw)]
+        fy_map = [min(f_rh - 1, (iy * pixel_step) // f_step) for iy in range(rh)]
+    else:
+        fx_map = fy_map = f_rgb = None
+        f_rw = 0
 
     for iy, (cz, lz, rz) in enumerate(z_rows):
         row_off = iy * rw
+        fy_off = fy_map[iy] * f_rw if fy_map is not None else 0
         for ix, (cx, lx, rx) in enumerate(x_cols):
             idx = row_off + ix
             j = idx * 3
@@ -1776,6 +2161,9 @@ def _assemble_topdown_ppm(rw, rh, x_cols, z_rows, bpp, pixel_step, reg_set, worl
                 if entry is None:
                     if not has_chunk(cx, cz):
                         rgb_buf[j], rgb_buf[j + 1], rgb_buf[j + 2] = 26, 31, 42
+                    elif f_rgb is not None:
+                        fj = (fy_off + fx_map[ix]) * 3
+                        rgb_buf[j], rgb_buf[j + 1], rgb_buf[j + 2] = f_rgb[fj], f_rgb[fj + 1], f_rgb[fj + 2]
                     else:
                         rgb_buf[j], rgb_buf[j + 1], rgb_buf[j + 2] = 30, 37, 50
                     continue
@@ -1785,6 +2173,9 @@ def _assemble_topdown_ppm(rw, rh, x_cols, z_rows, bpp, pixel_step, reg_set, worl
                 if tile is None:
                     if not has_chunk(cx, cz):
                         rgb_buf[j], rgb_buf[j + 1], rgb_buf[j + 2] = 26, 31, 42
+                    elif f_rgb is not None:
+                        fj = (fy_off + fx_map[ix]) * 3
+                        rgb_buf[j], rgb_buf[j + 1], rgb_buf[j + 2] = f_rgb[fj], f_rgb[fj + 1], f_rgb[fj + 2]
                     else:
                         rgb_buf[j], rgb_buf[j + 1], rgb_buf[j + 2] = 30, 37, 50
                     continue
@@ -1851,9 +2242,34 @@ def count_uncached_topdown(world, view_cx, view_cz, bpp, cw, ch, pixel_step, til
     return missing
 
 
+def count_uncached_chunks(world, view_cx, view_cz, bpp, cw, ch, pixel_step, tile_cache, col_cache):
+    """Zaehlt eindeutige fehlende existierende Chunks fuer das gegebene Vorschau-Raster."""
+    rw = max(1, (cw + pixel_step - 1) // pixel_step)
+    rh = max(1, (ch + pixel_step - 1) // pixel_step)
+    wx_arr = [int(math.floor(view_cx + (ix * pixel_step + pixel_step * 0.5 - cw * 0.5) * bpp)) for ix in range(rw)]
+    wz_arr = [int(math.floor(view_cz + (iy * pixel_step + pixel_step * 0.5 - ch * 0.5) * bpp)) for iy in range(rh)]
+    x_cols = [(wx >> 4, wx & 15, wx >> 9) for wx in wx_arr]
+    z_rows = [(wz >> 4, wz & 15, wz >> 9) for wz in wz_arr]
+    reg_set = world.region_set()
+    sparse_mode = (bpp * pixel_step >= _SPARSE_THRESHOLD)
+    chunks = set()
+    for cz, lz, rz in z_rows:
+        for cx, lx, rx in x_cols:
+            if (rx, rz) not in reg_set:
+                continue
+            if sparse_mode:
+                if (cx, cz, lx, lz) in col_cache:
+                    continue
+            elif (cx, cz) in tile_cache:
+                continue
+            if (cx, cz) not in chunks and world.has_chunk(cx, cz):
+                chunks.add((cx, cz))
+    return len(chunks)
+
+
 def render_topdown_ppm(world, view_cx, view_cz, bpp, cw, ch, pixel_step=2,
                        tile_cache=None, col_cache=None, water=True, extra=None,
-                       ymin=None, ymax=None, cancel_fn=None, progress_fn=None):
+                       ymin=None, ymax=None, cancel_fn=None, progress_fn=None, fallback=None):
     """Rendert eine Top-Down-Ansicht der Welt als PPM-Bytes + Hoehengitter."""
     if tile_cache is None:
         tile_cache = {}
@@ -1874,6 +2290,7 @@ def render_topdown_ppm(world, view_cx, view_cz, bpp, cw, ch, pixel_step=2,
 
     # Fehlende Chunks nach Region (von der Ansicht-Mitte nach aussen) und Sektor-Offset sortieren
     by_reg = defaultdict(list)
+    by_chunk = {}
     viewport_keys = set()
     for cz, lz, rz in z_rows:
         for cx, lx, rx in x_cols:
@@ -1886,6 +2303,18 @@ def render_topdown_ppm(world, view_cx, view_cz, bpp, cw, ch, pixel_step=2,
                 viewport_keys.add(key)
                 if key in col_cache:
                     continue
+                ck = (cx, cz)
+                lst = by_chunk.get(ck)
+                if lst is None:
+                    off, _ = world.chunk_loc(cx, cz)
+                    if not off:
+                        by_chunk[ck] = False
+                        continue
+                    lst = []
+                    by_chunk[ck] = lst
+                    by_reg[(rx, rz)].append((off, cx, cz, lst))
+                if lst is not False:
+                    lst.append((lx, lz))
             else:
                 key = (cx, cz)
                 if key in viewport_keys:
@@ -1893,71 +2322,72 @@ def render_topdown_ppm(world, view_cx, view_cz, bpp, cw, ch, pixel_step=2,
                 viewport_keys.add(key)
                 if key in tile_cache:
                     continue
-            off, _ = world.chunk_loc(cx, cz)
-            if off:
-                by_reg[(rx, rz)].append((off, key))
+                off, _ = world.chunk_loc(cx, cz)
+                if off:
+                    by_reg[(rx, rz)].append((off, cx, cz))
 
     rcx = view_cx / 512.0 - 0.5
     rcz = view_cz / 512.0 - 0.5
-    todo = []
-    for rkey in sorted(by_reg, key=lambda rk: (rk[0] - rcx) ** 2 + (rk[1] - rcz) ** 2):
-        by_reg[rkey].sort(key=lambda item: (item[0], item[1][0], item[1][1]))
-        todo.extend(item[1] for item in by_reg[rkey])
-
     last_emit = time.monotonic()
-    last_ck = None
-    last_nbt = None
-    for i, target in enumerate(todo):
-        if cancel_fn and (i & 7) == 0 and cancel_fn():
-            return None
-        if (i & 7) == 7:
-            time.sleep(0)
-        if sparse_mode:
-            cx, cz, lx, lz = target
-            if (cx, cz) in tile_cache:
-                trgb, th = tile_cache[(cx, cz)]
-                ti = (lz << 4) | lx
-                tj = ti * 3
-                col_cache[target] = (trgb[tj], trgb[tj + 1], trgb[tj + 2], th[ti])
-            else:
-                ck = (cx, cz)
-                if ck != last_ck:
-                    last_ck = ck
-                    try:
-                        last_nbt = world.chunk(cx, cz)
-                    except Exception:
-                        last_nbt = False
-                nbt = last_nbt
-                if nbt:
-                    col_cache[target] = chunk_topdown_single(nbt, lx, lz, world.dim, water, extra, ymin, ymax)
+    leg_cache = {}
+    done_cnt = 0
+    for rkey in sorted(by_reg, key=lambda rk: (rk[0] - rcx) ** 2 + (rk[1] - rcz) ** 2):
+        items = by_reg[rkey]
+        items.sort(key=lambda item: (item[0], item[1], item[2]))
+        reg_data = world.read_region_bytes(rkey[0], rkey[1]) if len(items) >= 12 else None
+        for item in items:
+            if cancel_fn and (done_cnt & 7) == 0 and cancel_fn():
+                return None
+            if (done_cnt & 7) == 7:
+                time.sleep(0)
+            done_cnt += 1
+            if sparse_mode:
+                _, cx, cz, cols_list = item
+                if (cx, cz) in tile_cache:
+                    trgb, th = tile_cache[(cx, cz)]
+                    for lx, lz in cols_list:
+                        ti = (lz << 4) | lx
+                        tj = ti * 3
+                        col_cache[(cx, cz, lx, lz)] = (trgb[tj], trgb[tj + 1], trgb[tj + 2], th[ti])
                 else:
-                    col_cache[target] = (0, 0, 0, -32768)
-        else:
-            cx, cz = target
-            try:
-                nbt = world.chunk(cx, cz)
-            except Exception:
-                nbt = None
-            if nbt:
-                tile_cache[target] = chunk_topdown_tile(nbt, world.dim, water, extra, ymin, ymax)
+                    try:
+                        nbt = world.chunk_from_bytes(reg_data, cx, cz, minimal=True) if reg_data is not None else world.chunk(cx, cz)
+                    except Exception:
+                        nbt = None
+                    if nbt:
+                        cols_map = chunk_topdown_cols(nbt, cols_list, world.dim, water, extra, ymin, ymax, leg_cache)
+                        for (lx, lz), val in cols_map.items():
+                            col_cache[(cx, cz, lx, lz)] = val
+                    else:
+                        for lx, lz in cols_list:
+                            col_cache[(cx, cz, lx, lz)] = (0, 0, 0, -32768)
             else:
-                tile_cache[target] = (bytes(768), array('h', [-32768] * 256))
+                _, cx, cz = item
+                try:
+                    nbt = world.chunk_from_bytes(reg_data, cx, cz, minimal=True) if reg_data is not None else world.chunk(cx, cz)
+                except Exception:
+                    nbt = None
+                if nbt:
+                    tile_cache[(cx, cz)] = chunk_topdown_tile(nbt, world.dim, water, extra, ymin, ymax, leg_cache)
+                else:
+                    tile_cache[(cx, cz)] = (bytes(768), array('h', [-32768] * 256))
 
-        if progress_fn and (i & 15) == 15:
-            now = time.monotonic()
-            if now - last_emit >= 0.25:
-                last_emit = now
-                ppm_p, hg_p = _assemble_topdown_ppm(
-                    rw, rh, x_cols, z_rows, bpp, pixel_step, reg_set, world,
-                    tile_cache, col_cache, sparse_mode)
-                progress_fn(ppm_p, pixel_step, hg_p, wx_arr, wz_arr)
+            if progress_fn and (done_cnt & 7) == 7:
+                now = time.monotonic()
+                if now - last_emit >= 0.18:
+                    last_emit = now
+                    ppm_p, hg_p = _assemble_topdown_ppm(
+                        rw, rh, x_cols, z_rows, bpp, pixel_step, reg_set, world,
+                        tile_cache, col_cache, sparse_mode, fallback=fallback)
+                    progress_fn(ppm_p, pixel_step, hg_p, wx_arr, wz_arr)
+        reg_data = None
 
     if cancel_fn and cancel_fn():
         return None
 
     ppm, h_grid = _assemble_topdown_ppm(
         rw, rh, x_cols, z_rows, bpp, pixel_step, reg_set, world,
-        tile_cache, col_cache, sparse_mode)
+        tile_cache, col_cache, sparse_mode, fallback=fallback)
     _trim_cache(tile_cache, 32000, keep=viewport_keys)
     _trim_cache(col_cache, 120000, keep=viewport_keys)
     return ppm, rw, rh, pixel_step, h_grid, wx_arr, wz_arr
@@ -2119,7 +2549,6 @@ def _emit_octant_block(geo, x, y, z, om, base_id, kt, ks, kb, grid, idx_cell,
         axis = d // 2
         pos = (d % 2 == 0)
         mat = kt if d == 2 else (kb if d == 3 else ks)
-        buf = geo[mat]
 
         def has_oct(mask_val, s, u, v):
             if axis == 0:
@@ -2132,6 +2561,7 @@ def _emit_octant_block(geo, x, y, z, om, base_id, kt, ks, kb, grid, idx_cell,
 
         def emit_uv_plane(p_coord, rects):
             nonlocal cnt
+            buf = geo[mat]
             p_val = (x if axis == 0 else (y if axis == 1 else z)) + p_coord
             for u0, v0, u1, v1 in rects:
                 if axis == 0:
@@ -2276,9 +2706,11 @@ def _convert_world(world, out_path, x1, z1, x2, z2, ymin, ymax, scale, water, ja
         return sid
 
     grid = array('H', bytes(2 * SX * SY * SZ))
+    row_nonempty = bytearray(SY * SZ)
     cx_lo, cx_hi = x1 >> 4, x2 >> 4
     cz_lo, cz_hi = z1 >> 4, z2 >> 4
-    chunk_coords = []
+    by_reg_chunks = defaultdict(list)
+    nchunks = 0
     for cx in range(cx_lo, cx_hi + 1):
         for cz in range(cz_lo, cz_hi + 1):
             if is_round:
@@ -2286,64 +2718,74 @@ def _convert_world(world, out_path, x1, z1, x2, z2, ymin, ymax, scale, water, ja
                 qz = min(max(wcz, cz * 16), cz * 16 + 16)
                 if ((qx - wcx) / mrx) ** 2 + ((qz - wcz) / mrz) ** 2 > 1.02:
                     continue
-            chunk_coords.append((cx, cz))
+            by_reg_chunks[(cx >> 5, cz >> 5)].append((cx, cz))
+            nchunks += 1
 
-    nchunks = len(chunk_coords)
     done = 0
     found = 0
     sy_lo, sy_hi = ymin >> 4, ymax >> 4
-    for cx, cz in chunk_coords:
-        done += 1
-        if (done & 3) == 0:
-            time.sleep(0)
-        if done % 16 == 0 or done == nchunks:
+    for (rx, rz), rchunks in sorted(by_reg_chunks.items()):
+        reg_data = world.read_region_bytes(rx, rz)
+        if not reg_data:
+            done += len(rchunks)
             log(tr(lang, 'log_chunks', done, nchunks))
-        try:
-            nbt = world.chunk(cx, cz)
-        except Exception as e:
-            log('  Chunk %d,%d: %s' % (cx, cz, e))
             continue
-        if not nbt:
-            continue
-        found += 1
-        bx0, bz0 = cx * 16, cz * 16
-        lx0, lx1 = max(x1, bx0) - bx0, min(x2, bx0 + 15) - bx0
-        lz0, lz1 = max(z1, bz0) - bz0, min(z2, bz0 + 15) - bz0
-        for sy, pal, idx in chunk_sections(nbt, legacy_ids, detailed=detailed_blocks):
-            if sy < sy_lo or sy > sy_hi:
+        rchunks.sort(key=lambda c: world.chunk_loc(c[0], c[1])[0])
+        for cx, cz in rchunks:
+            done += 1
+            if (done & 3) == 0:
+                time.sleep(0)
+            if done % 16 == 0 or done == nchunks:
+                log(tr(lang, 'log_chunks', done, nchunks))
+            try:
+                nbt = world.chunk_from_bytes(reg_data, cx, cz, minimal=True)
+            except Exception as e:
+                log('  Chunk %d,%d: %s' % (cx, cz, e))
                 continue
-            pmap = [gid(p) for p in pal]
-            if not any(pmap):
+            if not nbt:
                 continue
-            by0 = sy * 16
-            ly0, ly1 = max(ymin, by0) - by0, min(ymax, by0 + 15) - by0
-            for ly in range(ly0, ly1 + 1):
-                gy = by0 + ly - ymin
-                for lz in range(lz0, lz1 + 1):
-                    gz = bz0 + lz - z1
-                    row = (gy * SZ + gz) * SX + (bx0 - x1)
-                    si = ly * 256 + lz * 16
-                    if is_round:
-                        srow = gz * SX + (bx0 - x1)
-                        if idx is None:
-                            v = pmap[0]
-                            for lx in range(lx0, lx1 + 1):
-                                if in_shape[srow + lx]:
-                                    grid[row + lx] = v
+            found += 1
+            bx0, bz0 = cx * 16, cz * 16
+            lx0, lx1 = max(x1, bx0) - bx0, min(x2, bx0 + 15) - bx0
+            lz0, lz1 = max(z1, bz0) - bz0, min(z2, bz0 + 15) - bz0
+            for sy, pal, idx in chunk_sections(nbt, legacy_ids, detailed=detailed_blocks, sy_lo=sy_lo, sy_hi=sy_hi):
+                if sy < sy_lo or sy > sy_hi:
+                    continue
+                pmap = [gid(p) for p in pal]
+                if not any(pmap):
+                    continue
+                by0 = sy * 16
+                ly0, ly1 = max(ymin, by0) - by0, min(ymax, by0 + 15) - by0
+                for ly in range(ly0, ly1 + 1):
+                    gy = by0 + ly - ymin
+                    gy_row_off = gy * SZ
+                    for lz in range(lz0, lz1 + 1):
+                        gz = bz0 + lz - z1
+                        row_nonempty[gy_row_off + gz] = 1
+                        row = (gy_row_off + gz) * SX + (bx0 - x1)
+                        si = ly * 256 + lz * 16
+                        if is_round:
+                            srow = gz * SX + (bx0 - x1)
+                            if idx is None:
+                                v = pmap[0]
+                                for lx in range(lx0, lx1 + 1):
+                                    if in_shape[srow + lx]:
+                                        grid[row + lx] = v
+                            else:
+                                for lx in range(lx0, lx1 + 1):
+                                    if in_shape[srow + lx]:
+                                        p = idx[si + lx]
+                                        grid[row + lx] = pmap[p] if p < len(pmap) else 0
                         else:
-                            for lx in range(lx0, lx1 + 1):
-                                if in_shape[srow + lx]:
+                            if idx is None:
+                                v = pmap[0]
+                                for lx in range(lx0, lx1 + 1):
+                                    grid[row + lx] = v
+                            else:
+                                for lx in range(lx0, lx1 + 1):
                                     p = idx[si + lx]
                                     grid[row + lx] = pmap[p] if p < len(pmap) else 0
-                    else:
-                        if idx is None:
-                            v = pmap[0]
-                            for lx in range(lx0, lx1 + 1):
-                                grid[row + lx] = v
-                        else:
-                            for lx in range(lx0, lx1 + 1):
-                                p = idx[si + lx]
-                                grid[row + lx] = pmap[p] if p < len(pmap) else 0
+        reg_data = None
 
     log(tr(lang, 'log_chunks_data', found, nchunks))
     log(tr(lang, 'log_btypes', len(names) - 1))
@@ -2445,47 +2887,94 @@ def _convert_world(world, out_path, x1, z1, x2, z2, ymin, ymax, scale, water, ja
     ox, oz = SX / 2.0, SZ / 2.0
     nquads = 0
     strideY = SX * SZ
+    is_opaque_full = [is_full[sid] and not trans[state_base[sid]] for sid in range(nstates)]
+    mat_top = [state_base[sid] * 3 for sid in range(nstates)]
+    mat_side = [state_base[sid] * 3 + (1 if textured else 0) for sid in range(nstates)]
+    mat_bot = [state_base[sid] * 3 + (2 if textured else 0) for sid in range(nstates)]
+    g = grid
+    occ = occ_mask
+    op_full = is_opaque_full
+    m_top = mat_top
+    m_side = mat_side
+    m_bot = mat_bot
+    row_ne = row_nonempty
+    sx_m1, sy_m1, sz_m1 = SX - 1, SY - 1, SZ - 1
 
     for y in range(SY):
+        f2y = f2[y]
+        f3y = f3[y]
+        inner_y = (0 < y < sy_m1)
+        y_row = y * SZ
+        y_base = y_row * SX
         for z in range(SZ):
+            if not row_ne[y_row + z]:
+                continue
             if (z & 15) == 0:
                 time.sleep(0)
-            base = (y * SZ + z) * SX
+            f4z = f4[z]
+            f5z = f5[z]
+            inner_yz = inner_y and (0 < z < sz_m1)
+            base = y_base + z * SX
             for x in range(SX):
                 i = base + x
-                sid = grid[i]
+                sid = g[i]
                 if not sid:
                     continue
+                if op_full[sid]:
+                    if inner_yz and 0 < x < sx_m1:
+                        if ((occ[g[i + 1]] & 2) and (occ[g[i - 1]] & 1) and
+                                (occ[g[i + strideY]] & 8) and (occ[g[i - strideY]] & 4) and
+                                (occ[g[i + SX]] & 32) and (occ[g[i - SX]] & 16)):
+                            continue
+                    ms = m_side[sid]
+                    n = g[i + 1] if x < sx_m1 else 0
+                    if not (occ[n] & 2):
+                        f0[x][(z, y)] = ms
+                    n = g[i - 1] if x > 0 else 0
+                    if not (occ[n] & 1):
+                        f1[x][(z, y)] = ms
+                    n = g[i + strideY] if y < sy_m1 else 0
+                    if not (occ[n] & 8):
+                        f2y[(x, z)] = m_top[sid]
+                    if y > 0:
+                        n = g[i - strideY]
+                        if not (occ[n] & 4):
+                            f3y[(x, z)] = m_bot[sid]
+                    n = g[i + SX] if z < sz_m1 else 0
+                    if not (occ[n] & 32):
+                        f4z[(x, y)] = ms
+                    n = g[i - SX] if z > 0 else 0
+                    if not (occ[n] & 16):
+                        f5z[(x, y)] = ms
+                    continue
+
                 b = state_base[sid]
-                if textured:
-                    kt, ks, kb = b * 3, b * 3 + 1, b * 3 + 2
-                else:
-                    kt = ks = kb = b * 3
+                kt, ks, kb = m_top[sid], m_side[sid], m_bot[sid]
 
                 if is_full[sid]:
                     tb = trans[b]
                     # +X / -X
-                    n = grid[i + 1] if x + 1 < SX else 0
-                    if not (occ_mask[n] & 2) and not (tb and state_base[n] == b and is_full[n]):
+                    n = g[i + 1] if x < sx_m1 else 0
+                    if not (occ[n] & 2) and not (tb and state_base[n] == b and is_full[n]):
                         f0[x][(z, y)] = ks
-                    n = grid[i - 1] if x > 0 else 0
-                    if not (occ_mask[n] & 1) and not (tb and state_base[n] == b and is_full[n]):
+                    n = g[i - 1] if x > 0 else 0
+                    if not (occ[n] & 1) and not (tb and state_base[n] == b and is_full[n]):
                         f1[x][(z, y)] = ks
                     # +Y / -Y   (unterhalb des Bereichs: keine Bodenflaechen)
-                    n = grid[i + strideY] if y + 1 < SY else 0
-                    if not (occ_mask[n] & 8) and not (tb and state_base[n] == b and is_full[n]):
-                        f2[y][(x, z)] = kt
+                    n = g[i + strideY] if y < sy_m1 else 0
+                    if not (occ[n] & 8) and not (tb and state_base[n] == b and is_full[n]):
+                        f2y[(x, z)] = kt
                     if y > 0:
-                        n = grid[i - strideY]
-                        if not (occ_mask[n] & 4) and not (tb and state_base[n] == b and is_full[n]):
-                            f3[y][(x, z)] = kb
+                        n = g[i - strideY]
+                        if not (occ[n] & 4) and not (tb and state_base[n] == b and is_full[n]):
+                            f3y[(x, z)] = kb
                     # +Z / -Z
-                    n = grid[i + SX] if z + 1 < SZ else 0
-                    if not (occ_mask[n] & 32) and not (tb and state_base[n] == b and is_full[n]):
-                        f4[z][(x, y)] = ks
-                    n = grid[i - SX] if z > 0 else 0
-                    if not (occ_mask[n] & 16) and not (tb and state_base[n] == b and is_full[n]):
-                        f5[z][(x, y)] = ks
+                    n = g[i + SX] if z < sz_m1 else 0
+                    if not (occ[n] & 32) and not (tb and state_base[n] == b and is_full[n]):
+                        f4z[(x, y)] = ks
+                    n = g[i - SX] if z > 0 else 0
+                    if not (occ[n] & 16) and not (tb and state_base[n] == b and is_full[n]):
+                        f5z[(x, y)] = ks
                 elif oct_mask[sid]:
                     nquads += _emit_octant_block(
                         geo, x, y, z, oct_mask[sid], b, kt, ks, kb, grid, i,
@@ -2591,6 +3080,8 @@ def _convert_world(world, out_path, x1, z1, x2, z2, ymin, ymax, scale, water, ja
     for mi, m in enumerate(sorted(geo)):
         if (mi & 15) == 0:
             time.sleep(0)
+        if not geo[m][0]:
+            continue
         b, fk = divmod(m, 3)
         n = names[b]
         r, g, bl, a = block_color(n)
@@ -2665,6 +3156,8 @@ def write_glb(path, prims, materials, textures, images):
 
     gl_prims = []
     for mat, (P, N, T, I) in prims:
+        if not P or not I:
+            continue
         gl_prims.append({
             'attributes': {
                 'POSITION': add_acc(P, 5126, 'VEC3', 3, 34962, True),
@@ -2675,6 +3168,8 @@ def write_glb(path, prims, materials, textures, images):
             'material': mat,
             'mode': 4,
         })
+    if not gl_prims:
+        raise RuntimeError('Keine sichtbare Geometrie zum Exportieren gefunden.')
 
     # Godot erlaubt max. 256 Surfaces pro Mesh -> auf mehrere Meshes/Nodes verteilen
     PER = 200
@@ -2831,6 +3326,8 @@ def run_gui(_test_close_ms=None):
         'auto_out': None,
         'in_sync': False,
         'exporting': False,
+        'export_proc': None,
+        'export_cancelled': False,
         'p_status_key': 'preview_wait',
         'p_status_arg': None,
     }
@@ -3315,26 +3812,42 @@ def run_gui(_test_close_ms=None):
                                        owx, owz, bpp, (cw + st_p - 1) // st_p, (ch + st_p - 1) // st_p))
                         return on_prog
 
-                    step2 = 2 if bpp <= 2.5 else (3 if bpp < 12.0 else 4)
+                    step2 = 2 if bpp <= 1.5 else (3 if bpp <= 4.0 else 4)
+                    for cand_s in (2, 3, 4, 6, 8, 12):
+                        if cand_s < step2:
+                            continue
+                        step2 = cand_s
+                        if count_uncached_chunks(w, view_cx, view_cz, bpp, cw, ch, step2, tcache, ccache) <= 2400:
+                            break
                     missing = count_uncached_topdown(w, view_cx, view_cz, bpp, cw, ch, step2, tcache, ccache)
+                    fb = None
                     if missing > 32:
-                        step1 = 12 if bpp >= 1.5 else (8 if bpp * 8 >= 4 else 6)
+                        step1 = 10 if bpp >= 1.0 else 6
+                        for cand_s1 in (6, 8, 10, 12, 16, 24):
+                            if cand_s1 < step1:
+                                continue
+                            step1 = cand_s1
+                            if count_uncached_chunks(w, view_cx, view_cz, bpp, cw, ch, step1, tcache, ccache) <= 400:
+                                break
                         if step1 > step2:
+                            c1 = count_uncached_chunks(w, view_cx, view_cz, bpp, cw, ch, step1, tcache, ccache)
                             res1 = render_topdown_ppm(
                                 w, view_cx, view_cz, bpp, cw, ch, pixel_step=step1,
                                 tile_cache=tcache, col_cache=ccache, water=wat, extra=extra,
                                 ymin=ymin, ymax=ymax, cancel_fn=lambda: gen != state['gen'],
-                                progress_fn=make_prog())
+                                progress_fn=make_prog() if c1 > 120 else None)
                             if res1 is None or gen != state['gen']:
                                 return
                             ppm1, rw1, rh1, st1, hg1, wxa1, wza1 = res1
                             q.put(('__PREVIEW__', gen, ppm1, st1, hg1, wxa1, wza1, False, owx, owz, bpp, rw1, rh1))
+                            nl1 = ppm1.find(b'\n', ppm1.find(b'\n', 3) + 1) + 1
+                            fb = (rw1, rh1, st1, ppm1[nl1:])
 
                     res2 = render_topdown_ppm(
                         w, view_cx, view_cz, bpp, cw, ch, pixel_step=step2,
                         tile_cache=tcache, col_cache=ccache, water=wat, extra=extra,
                         ymin=ymin, ymax=ymax, cancel_fn=lambda: gen != state['gen'],
-                        progress_fn=make_prog() if missing > 32 else None)
+                        progress_fn=make_prog() if missing > 32 else None, fallback=fb)
                     if res2 is None or gen != state['gen']:
                         return
                     ppm2, rw2, rh2, st2, hg2, wxa2, wza2 = res2
@@ -3810,7 +4323,7 @@ def run_gui(_test_close_ms=None):
         lbl_out.configure(text=t('lbl_out'))
         zone_pick_btn.configure(text=t('btn_zone'))
         zone_hint_lbl.configure(text=t('zone_hint'))
-        btn.configure(text=t('btn_build'))
+        btn.configure(text=t('btn_cancel') if state['exporting'] else t('btn_build'))
         p_title_lbl.configure(text=t('preview_title'))
         btn_fit_sel.configure(text=t('btn_fit_sel'))
         btn_fit_pl.configure(text=t('btn_fit_pl'))
@@ -3897,8 +4410,9 @@ def run_gui(_test_close_ms=None):
 
         if done_seen:
             pb.stop()
-            btn.configure(state='normal')
             state['exporting'] = False
+            state['export_proc'] = None
+            btn.configure(text=t('btn_build'), state='normal')
             if state['preview_deferred']:
                 state['preview_deferred'] = False
                 schedule_preview(60)
@@ -3907,6 +4421,14 @@ def run_gui(_test_close_ms=None):
 
     def start():
         if state['exporting']:
+            proc = state['export_proc']
+            if proc is not None and proc.poll() is None:
+                state['export_cancelled'] = True
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                q.put(t('log_cancelled'))
             return
         try:
             cx, cz = int(v['cx'].get()), int(v['cz'].get())
@@ -4010,26 +4532,78 @@ def run_gui(_test_close_ms=None):
         elif state['p_status_key'] in ('preview_loading', 'preview_refining'):
             state['preview_deferred'] = True
         state['gen'] += 1
+        state['export_cancelled'] = False
         state['exporting'] = True
-        btn.configure(state='disabled')
+        btn.configure(text=t('btn_cancel'), state='normal')
         pb.start(12)
 
+        script_path = os.path.abspath(__file__)
+        cmd = [sys.executable, '-B', '-u', script_path, v['world'].get().strip(), '-o', out_path,
+               '--box', str(cx - rx), str(cz - rz), str(cx + rx - 1), str(cz + rz - 1),
+               '--dim', v['dim'].get(), '--scale', str(scale),
+               '--shape', cur_shape, '--lang', cur_lang]
+        if ymin is not None:
+            cmd += ['--ymin', str(ymin)]
+        if ymax is not None:
+            cmd += ['--ymax', str(ymax)]
+        if not water.get():
+            cmd.append('--no-water')
+        if jar:
+            cmd += ['--jar', jar]
+        if cur_det:
+            cmd.append('--detailed-blocks')
+
+        cflags = 0x08000000 if sys.platform == 'win32' else 0
+        try:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+                creationflags=cflags)
+        except Exception as e:
+            state['exporting'] = False
+            pb.stop()
+            btn.configure(text=t('btn_build'), state='normal')
+            q.put(tr(cur_lang, 'log_err', e))
+            return
+        state['export_proc'] = proc
+
         def work():
+            saw_err = False
             try:
-                convert(v['world'].get(), out_path, cx - rx, cz - rz, cx + rx - 1, cz + rz - 1,
-                        ymin, ymax, v['dim'].get(), scale, water.get(), jar, log=q.put,
-                        shape=cur_shape, detailed_blocks=cur_det, lang=cur_lang)
+                for line in proc.stdout:
+                    s = line.rstrip('\r\n')
+                    if s.startswith(('FEHLER:', 'ERROR:')):
+                        saw_err = True
+                    q.put(s)
+                rc = proc.wait()
+                if rc not in (0, None) and not state['export_cancelled'] and not saw_err:
+                    q.put(tr(cur_lang, 'log_err', 'Exit-Code %d' % rc))
             except Exception as e:
                 q.put(tr(cur_lang, 'log_err', e))
-            q.put('__DONE__')
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+                q.put('__DONE__')
         threading.Thread(target=work, daemon=True).start()
 
+    def on_close():
+        proc = state['export_proc']
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        root.destroy()
+
+    root.protocol('WM_DELETE_WINDOW', on_close)
     btn.configure(command=start)
     apply_lang()
     logline(t('log_init'))
     poll()
     if _test_close_ms is not None:
-        root.after(_test_close_ms, root.destroy)
+        root.after(_test_close_ms, on_close)
     root.mainloop()
 
 
@@ -4041,6 +4615,11 @@ def main():
     if len(sys.argv) == 1:
         run_gui()
         return
+    if hasattr(sys.stdout, 'reconfigure'):
+        try:
+            sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description='Minecraft Java world (1.2.1 - 1.21+) -> .glb map for The Zone FPV Simulator')
     ap.add_argument('--version', action='version', version='mc2zone ' + __version__)
     ap.add_argument('world', help='Path to Minecraft world folder (containing level.dat)')
@@ -4067,8 +4646,12 @@ def main():
         rz = a.radius if a.radius_z is None else a.radius_z
         x1, z1, x2, z2 = c[0] - a.radius, c[1] - rz, c[0] + a.radius - 1, c[1] + rz - 1
     jar = find_minecraft_jar() if a.jar == 'auto' else a.jar
-    convert(a.world, a.out, x1, z1, x2, z2, a.ymin, a.ymax, a.dim, a.scale,
-            not a.no_water, jar or None, shape=a.shape, detailed_blocks=a.detailed_blocks, lang=a.lang)
+    try:
+        convert(a.world, a.out, x1, z1, x2, z2, a.ymin, a.ymax, a.dim, a.scale,
+                not a.no_water, jar or None, shape=a.shape, detailed_blocks=a.detailed_blocks, lang=a.lang)
+    except Exception as e:
+        print(tr(a.lang, 'log_err', e), flush=True)
+        sys.exit(1)
 
 
 if __name__ == '__main__':
